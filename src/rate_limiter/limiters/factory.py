@@ -19,4 +19,4 @@ class RateLimiterFactory:
         elif algorithm == Algorithm.TOKEN_BUCKET:
             return AsyncTokenBucketLimiter(rule, redis_url)
         else:
-            raise InvalidConfigurationError (f"Unsupported algorithm: {algorithm}")
+            raise InvalidConfigurationError (f"Unsupported algorithm: {algorithm}")

@@ -80,4 +80,4 @@ def rate_limit_descriptor(limiter: RateLimiter, scope: Scope = Scope.IP, rule_na
     """
     def decorator(func):
         return RateLimitDescriptor(func, limiter, scope, rule_name)
-    return decorator
+    return decorator

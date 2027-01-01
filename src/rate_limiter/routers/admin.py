@@ -61,4 +61,4 @@ async def get_reset_identifier(identifier: str, request: Request):
     # (see gateway.py) — same pattern as RateLimitMiddleware uses
     await request.app.state.limiter.reset(rl_key)
 
-    return {"message": f"Rate limit reset for {identifier}"}
+    return {"message": f"Rate limit reset for {identifier}"}
