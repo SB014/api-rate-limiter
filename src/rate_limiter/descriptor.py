@@ -4,6 +4,7 @@ import functools
 import inspect
 from rate_limiter.models import RateLimitKey
 from rate_limiter.exceptions import RateLimitExceeded
+from rate_limiter.identifiers import resolve_identifier
 
 
 class RateLimitDescriptor:
@@ -49,10 +50,10 @@ class RateLimitDescriptor:
             # maps raw *args/**kwargs to named parameters of the original function
             # so "request" can be found regardless of positional vs keyword call style
             bound = sig.bind(*args, **kwargs)
-            request = str(bound.arguments.get("request"))
+            identifier = resolve_identifier(bound.arguments.get("request"))
 
             # build the rate limit key from the extracted identifier
-            rl_key = RateLimitKey(identifier=request, scope=self._scope, rule_name=self._rule_name)
+            rl_key = RateLimitKey(identifier=identifier, scope=self._scope, rule_name=self._rule_name)
 
             # await required — is_allowed is an async Redis call (Phase 4)
             rl_result = await self._limiter.is_allowed(rl_key)
@@ -79,4 +80,4 @@ def rate_limit_descriptor(limiter: RateLimiter, scope: Scope = Scope.IP, rule_na
     """
     def decorator(func):
         return RateLimitDescriptor(func, limiter, scope, rule_name)
-    return decorator
+    return decorator

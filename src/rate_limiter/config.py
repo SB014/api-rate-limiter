@@ -3,6 +3,7 @@ from pydantic_settings import BaseSettings,SettingsConfigDict
 from typing import Literal
 from rate_limiter.enums import Algorithm
 from functools import lru_cache
+from urllib.parse import quote
 
 class RedisSettings(BaseModel):
     host: str = "localhost"
@@ -13,7 +14,8 @@ class RedisSettings(BaseModel):
     @property
     def url(self):
         if(self.password is not None):
-            passwordVal = self.password.get_secret_value()
+            # quote() because characters like @ or / in a password would break the URL
+            passwordVal = quote(self.password.get_secret_value(), safe="")
             return f'redis://:{passwordVal}@{self.host}:{self.port}/{self.db}'
         else:
             return f'redis://{self.host}:{self.port}/{self.db}'
@@ -40,6 +42,9 @@ class Settings(BaseSettings):
     admin_key : SecretStr
     debug : bool = False
     log_level : Literal["DEBUG", "INFO", "WARNING", "ERROR"] =  "INFO"
+    # what to do when Redis is down: True lets requests through unlimited,
+    # False rejects them with 503
+    fail_open : bool = True
 
 @lru_cache()   
 def get_settings() -> Settings:
@@ -49,4 +54,4 @@ def get_settings() -> Settings:
 #     It's a known limitation of static type checkers with pydantic_settings.BaseSettings — they can't see that required fields get populated from environment variables at runtime, so they flag it as if you forgot to pass an argument to a regular constructor.
 # type: ignore[call-arg]
 
-# This tells Pyright/Pylance specifically "I know what I'm doing here, don't flag this line." It doesn't affect runtime behavior at all.
+# This tells Pyright/Pylance specifically "I know what I'm doing here, don't flag this line." It doesn't affect runtime behavior at all.

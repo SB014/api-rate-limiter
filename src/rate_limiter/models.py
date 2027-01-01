@@ -1,5 +1,6 @@
 from __future__ import annotations
-from dataclasses import field,dataclass
+import math
+from dataclasses import dataclass
 from datetime import datetime
 from rate_limiter.enums import Algorithm,RateLimitStatus,Scope
 
@@ -27,10 +28,6 @@ class RateLimitKey:
     
     @property
     def redis_key(self):
-        scope_value = self.scope.value
-        rule_name = self.rule_name
-        identifier = self.identifier
-        
         return f"rl:{self.scope.value}:{self.rule_name}:{self.identifier}"
     
 @dataclass
@@ -47,5 +44,11 @@ class RateLimitResult:
     
     @property
     def headers(self) -> dict[str, str]:
-        return {"X-RateLimit-Limit" : str(self.limit), "X-RateLimit-Remaining" : str(self.remaining), "X-RateLimit-Reset" : str(self.reset_at.timestamp()), "Retry-After" : "0" if self.is_allowed else str(self.retry_after)} 
-        
+        # HTTP defines Retry-After as whole seconds. Both values are rounded UP so a
+        # client that waits exactly this long is never a fraction of a second early
+        return {
+            "X-RateLimit-Limit": str(self.limit),
+            "X-RateLimit-Remaining": str(self.remaining),
+            "X-RateLimit-Reset": str(math.ceil(self.reset_at.timestamp())),
+            "Retry-After": "0" if self.is_allowed else str(math.ceil(self.retry_after)),
+        }

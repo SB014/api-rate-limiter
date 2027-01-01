@@ -1,66 +1,59 @@
+import time
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from rate_limiter.enums import Algorithm, RateLimitStatus
 from rate_limiter.limiters.redis_base import AsyncRedisRateLimiter
 from rate_limiter.models import RateLimitKey, RateLimitResult
-from rate_limiter.enums import RateLimitStatus
-from datetime import datetime, timedelta
-import time
 
 
 class AsyncSlidingWindowLimiter(AsyncRedisRateLimiter):
+    """Redis sorted set — one entry per allowed request, scored by timestamp."""
+
+    ALGORITHM = Algorithm.SLIDING_WINDOW
+
+    # ARGV: now, window_seconds, limit, unique member
+    #
+    # 1. drop timestamps that have left the window — this is what makes it slide
+    # 2. count what's left; add this request only if there is room, so denied
+    #    requests don't consume quota
+    # 3. EXPIRE is only cleanup for idle users; the window logic is step 1
+    #
+    # Returns the oldest timestamp too: that is when the next slot frees up.
+    # (as a string — Lua numbers lose their decimals when returned to the client)
+    SCRIPT = """
+    local now, window, limit = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+    redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+    local count = redis.call('ZCARD', KEYS[1])
+    local allowed = 0
+    if count < limit then
+        redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
+        redis.call('EXPIRE', KEYS[1], ARGV[2])
+        count = count + 1
+        allowed = 1
+    end
+    local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+    return {allowed, count, oldest[2]}
+    """
 
     async def is_allowed(self, key: RateLimitKey) -> RateLimitResult:
-        # get Redis connection from pool — reuses existing connection, no new TCP handshake
-        redis = await self.get_redis()
+        # time.time() not time.monotonic() — scores are compared across servers,
+        # and monotonic clocks are relative to each machine's boot
+        now = time.time()
 
-        # Unix timestamp as float — must use time.time() not time.monotonic()
-        # because Redis ZREMRANGEBYSCORE compares scores across calls and servers
-        # time.monotonic() is relative to system boot — not universally comparable
-        current_time = time.time()
+        # the member must be unique per request: with the timestamp alone, two
+        # requests in the same instant would overwrite each other and count as one
+        allowed, count, oldest = await self._run_script(
+            key, now, self.rule.window_seconds, self.rule.requests, uuid4().hex
+        )
 
-        # remove all timestamps older than (now - window_seconds) from the sorted set
-        # score range: 0 (beginning of time) to cutoff — anything outside the window
-        # this is what makes it a SLIDING window — old entries are pruned on every request
-        await redis.zremrangebyscore(key.redis_key, 0, current_time - self.rule.window_seconds)
+        # capacity frees when the oldest request leaves the window
+        frees_in = max(0.0, float(oldest) + self.rule.window_seconds - now)
 
-        # count how many timestamps remain in the sorted set after pruning
-        # zcard returns 0 for non-existent keys — no None check needed unlike redis.get()
-        # this count = number of requests made within the current window
-        count = await redis.zcard(key.redis_key)
-
-        # remaining = how many more requests are allowed in this window
-        # clamped to 0 — never goes negative
-        remaining = max(0, self.rule.requests - count)
-
-        # count < requests (not <=) because count is BEFORE adding current request
-        # if count == requests, bucket is already full — deny the incoming request
-        status = RateLimitStatus.ALLOWED if count < self.rule.requests else RateLimitStatus.DENIED
-
-        # only add timestamp to sorted set if request is allowed
-        # member = str(current_time) — unique string identifier for this request
-        # score  = current_time      — float used for range-based expiry queries
-        # denied requests are NOT logged — they don't consume quota
-        if status == RateLimitStatus.ALLOWED:
-            await redis.zadd(key.redis_key, {str(current_time): current_time})
-
-        # reset TTL on every allowed request — keeps the key alive as long as
-        # requests keep coming. Unlike fixed window where TTL is set ONCE,
-        # sliding window resets TTL because the window slides with each request.
-        # if user goes quiet for window_seconds, Redis auto-deletes the key.
-        await redis.expire(key.redis_key, self.rule.window_seconds)
-
-        # TTL was just set to window_seconds — no need for an extra redis.ttl() call
-        ttl = self.rule.window_seconds
-
-        limit = self.rule.requests
-        reset_at = datetime.now() + timedelta(seconds=ttl)
-
-        # retry_after: how long until the oldest request expires and frees a slot
-        # only meaningful when denied — 0.0 when allowed
-        retry_after = float(ttl) if status == RateLimitStatus.DENIED else 0.0
-
-        return RateLimitResult(status, limit, remaining, reset_at, retry_after)
-
-    async def reset(self, key: RateLimitKey) -> None:
-        # delete the sorted set entirely — clears all timestamps for this key
-        # used in tests (reset between cases) and admin API (manual reset)
-        redis = await self.get_redis()
-        await redis.delete(key.redis_key)
+        return RateLimitResult(
+            status=RateLimitStatus.ALLOWED if allowed else RateLimitStatus.DENIED,
+            limit=self.rule.requests,
+            remaining=self.rule.requests - count,
+            reset_at=datetime.now() + timedelta(seconds=frees_in),
+            retry_after=0.0 if allowed else frees_in,
+        )

@@ -1,12 +1,34 @@
-from fastapi import APIRouter, Depends, Request
+import secrets
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 from rate_limiter.config import get_settings, Settings
 from rate_limiter.models import RateLimitKey
 from rate_limiter.enums import Scope
 
+# declaring the header this way also adds the "Authorize" button to /docs
+admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=False)
+
+
+async def require_admin_key(
+    provided: str | None = Security(admin_key_header),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    expected = settings.admin_key.get_secret_value()
+    # compare_digest takes the same time wherever the first wrong character is;
+    # == stops at the first mismatch, which leaks how much of a guess was right
+    if provided is None or not secrets.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid X-Admin-Key header")
+
+
 # prefix="/admin" means every route below is automatically namespaced —
 # this route's full path becomes /admin/status, /admin/reset/{identifier}, etc.
 # tags=["admin"] groups these routes together in the auto-generated OpenAPI docs
-router = APIRouter(prefix="/admin", tags=["admin"])
+#
+# dependencies=[...] runs require_admin_key before EVERY route in this router, so a
+# route added later is protected by default. Without it any client could call
+# /admin/reset on its own IP and never be rate limited.
+router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin_key)])
 
 
 @router.get("/status")
@@ -39,4 +61,4 @@ async def get_reset_identifier(identifier: str, request: Request):
     # (see gateway.py) — same pattern as RateLimitMiddleware uses
     await request.app.state.limiter.reset(rl_key)
 
-    return {"message": f"Rate limit reset for {identifier}"}
+    return {"message": f"Rate limit reset for {identifier}"}

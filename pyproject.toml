@@ -8,17 +8,17 @@ dependencies = [
     "fastapi>=0.111.0",
     "uvicorn>=0.30.0",
     "pydantic-settings>=2.3.0",
-    "redis>=5.0.0",
-    "aioredis>=2.0.0",
+    "redis>=5.0.1",
+    "prometheus-client>=0.20.0",
     "structlog>=24.0.0",
     "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
-    "pytest-asyncio>=0.23.0",
-    "fakeredis>=2.23.0",
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.24.0",
+    "fakeredis[lua]>=2.23.0",
     "httpx>=0.27.0",
 ]
 
@@ -32,6 +32,7 @@ packages = ["src/rate_limiter"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 src = ["src"]

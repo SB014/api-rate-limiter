@@ -4,6 +4,7 @@ import inspect
 from rate_limiter.enums import Scope
 from rate_limiter.models import RateLimitKey
 from rate_limiter.exceptions import RateLimitExceeded
+from rate_limiter.identifiers import resolve_identifier
 
 def rate_limit(limiter: RateLimiter, scope: Scope = Scope.IP, rule_name: str = "default"):
     def decorator(func): 
@@ -16,11 +17,11 @@ def rate_limit(limiter: RateLimiter, scope: Scope = Scope.IP, rule_name: str = "
                 #bound.arguments = { "request": incoming_request,"user_id": 42,"db": session}
                 
                 bound = sig.bind(*args, **kwargs)
-                request = str(bound.arguments.get("request"))
+                identifier = resolve_identifier(bound.arguments.get("request"))
                 
                 #building a rate limit key
                 
-                rl_key = RateLimitKey(identifier=request, scope=scope, rule_name=rule_name)
+                rl_key = RateLimitKey(identifier=identifier, scope=scope, rule_name=rule_name)
                 
                 
                 # calling is_allowed of limiter
@@ -37,7 +38,7 @@ def rate_limit(limiter: RateLimiter, scope: Scope = Scope.IP, rule_name: str = "
 
 # call sign:
 # @rate_limit(limiter=my_limiter)
-# def my_endpoint(request):
+# async def my_endpoint(request):
 #     ...
 
 

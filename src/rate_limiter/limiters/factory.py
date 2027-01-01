@@ -4,17 +4,19 @@ from rate_limiter.limiters.base import RateLimiter
 from rate_limiter.limiters.async_fixed_window import AsyncFixedWindowLimiter
 from rate_limiter.limiters.async_sliding_window import AsyncSlidingWindowLimiter
 from rate_limiter.limiters.async_token_bucket import AsyncTokenBucketLimiter
+from rate_limiter.limiters.redis_base import DEFAULT_REDIS_URL
 from rate_limiter.exceptions import InvalidConfigurationError
-        
+
+
 class RateLimiterFactory:
     @staticmethod
-    def create(algorithm: Algorithm, rule: RateLimitRule)->RateLimiter:
+    def create(algorithm: Algorithm, rule: RateLimitRule, redis_url: str = DEFAULT_REDIS_URL) -> RateLimiter:
         if algorithm == Algorithm.FIXED_WINDOW:
             #no need to check by .value as algorithm inherits from str and Enum, so it can be compared directly
-            return AsyncFixedWindowLimiter(rule)
+            return AsyncFixedWindowLimiter(rule, redis_url)
         elif algorithm == Algorithm.SLIDING_WINDOW:
-            return AsyncSlidingWindowLimiter(rule)
+            return AsyncSlidingWindowLimiter(rule, redis_url)
         elif algorithm == Algorithm.TOKEN_BUCKET:
-            return AsyncTokenBucketLimiter(rule)
+            return AsyncTokenBucketLimiter(rule, redis_url)
         else:
-            raise InvalidConfigurationError (f"Unsupported algorithm: {algorithm}")
+            raise InvalidConfigurationError (f"Unsupported algorithm: {algorithm}")
