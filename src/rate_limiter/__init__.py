@@ -27,8 +27,11 @@ from rate_limiter.limiters.factory import RateLimiterFactory
 # Phase 3 — application patterns for rate limiting
 from rate_limiter.decorators import rate_limit
 from rate_limiter.context import RateLimitContext
-from rate_limiter.middleware import RateLimitMiddleware
+from rate_limiter.middleware import RateLimitMiddleware, RequestLoggingMiddleware
 from rate_limiter.descriptor import RateLimitDescriptor, rate_limit_descriptor
+
+# Phase 5 — observability
+from rate_limiter.metrics import GatewayMetrics
 
 __all__ = [
     # enums
@@ -64,6 +67,9 @@ __all__ = [
     "rate_limit",
     "RateLimitContext",
     "RateLimitMiddleware",
+    "RequestLoggingMiddleware",
     "RateLimitDescriptor",
     "rate_limit_descriptor",
+    # observability
+    "GatewayMetrics",
 ]

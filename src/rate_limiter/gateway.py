@@ -1,75 +1,127 @@
+import math
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from rate_limiter.limiters.factory import RateLimiterFactory
-from rate_limiter.models import RateLimitRule
+
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
 from rate_limiter.config import get_settings
 from rate_limiter.enums import Scope
-from rate_limiter.middleware import RateLimitMiddleware
-from rate_limiter.routers import admin, proxy
+from rate_limiter.exceptions import RateLimitExceeded, RedisError
+from rate_limiter.limiters.factory import RateLimiterFactory
+from rate_limiter.logging_config import configure_logging
+from rate_limiter.metrics import GatewayMetrics
+from rate_limiter.middleware import RateLimitMiddleware, RequestLoggingMiddleware
+from rate_limiter.models import RateLimitRule
+from rate_limiter.routers import admin, metrics, proxy
+
+logger = structlog.get_logger("rate_limiter")
+
+# health checks and Prometheus scrapes must keep working while a client is over
+# its limit: a 429 on /health would make Docker report a healthy container as dead
+OPERATIONAL_PATHS = ("/health", "/metrics")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Runs once at server startup (before yield) and once at shutdown (after yield).
-    This is where the single shared limiter instance is created — NOT inside
-    get_redis() lazily, and NOT as a module-level global.
-
-    Why here and not lazily in get_redis():
-    If 100 simultaneous requests hit get_redis() when self._redis is None,
-    all 100 could pass the None-check before any finishes creating the pool —
-    each starts its own pool, wasting connections and silently overwriting
-    self._redis. Creating it once here, before the server accepts any
-    requests, eliminates that race entirely — there's no concurrent
-    "first access" moment to race on.
+    This is where the single shared limiter instance is created — NOT as a
+    module-level global.
 
     Why app.state and not a module-level global:
     app.state is scoped to this specific FastAPI instance. Tests can create
-    a fresh FastAPI() app with its own isolated state — no shared global,
-    no leakage between test runs or between multiple app instances in the
-    same process.
+    a fresh app with its own isolated state — no shared global, no leakage
+    between test runs or between multiple app instances in the same process.
     """
     # read configuration once at startup — cached via @lru_cache in get_settings()
-    limiterConf = get_settings()
+    settings = get_settings()
 
     # build the rule from settings — scope hardcoded to IP since Settings
     # doesn't currently expose a configurable scope field
     rule = RateLimitRule(
-        requests=limiterConf.rate_limit.requests,
-        window_seconds=limiterConf.rate_limit.window_seconds,
-        algorithm=limiterConf.algorithm,
+        requests=settings.rate_limit.requests,
+        window_seconds=settings.rate_limit.window_seconds,
+        algorithm=settings.algorithm,
         scope=Scope.IP,
-        burst=limiterConf.rate_limit.burst
+        burst=settings.rate_limit.burst,
     )
 
     # factory picks the correct concrete limiter class based on configured algorithm
-    limiter = RateLimiterFactory.create(algorithm=limiterConf.algorithm, rule=rule)
+    # stored on app.state — middleware reads it fresh on every request via
+    # request.app.state.limiter (see middleware.py) rather than at __init__ time
+    app.state.limiter = RateLimiterFactory.create(
+        algorithm=settings.algorithm, rule=rule, redis_url=settings.redis.url
+    )
+    app.state.metrics = GatewayMetrics(settings.algorithm)
 
-    # stored on app.state — middleware reads this fresh on every request via
-    # request.app.state.limiter (see middleware.py) rather than receiving it
-    # at __init__ time, solving the chicken-and-egg ordering problem below
-    app.state.limiter = limiter
+    logger.info(
+        "gateway_started",
+        algorithm=settings.algorithm.value,
+        requests=rule.requests,
+        window_seconds=rule.window_seconds,
+        burst=rule.burst,
+        redis_host=settings.redis.host,
+    )
 
     yield  # server runs and accepts requests here
 
     # cleanup on shutdown — closes the Redis connection pool gracefully
     # instead of leaking connections when the process exits
     await app.state.limiter.close()
+    logger.info("gateway_stopped")
 
 
-app = FastAPI(title="Rate Limiter Gateway", lifespan=lifespan)
+async def handle_rate_limit_exceeded(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    # raised by @rate_limit, RateLimitDescriptor and RateLimitContext inside a route —
+    # without this handler the client would see a 500 instead of a 429
+    return JSONResponse(
+        status_code=429,
+        content={"error": "Rate limit exceeded", "retry_after": exc.retry_after},
+        headers={
+            "Retry-After": str(math.ceil(exc.retry_after)),
+            "X-RateLimit-Limit": str(exc.limit),
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(math.ceil(time.time() + exc.retry_after)),
+        },
+    )
 
-# middleware registered here — BEFORE lifespan has run, so the limiter
-# does NOT exist yet at this exact line. This is fine because
-# RateLimitMiddleware.dispatch() fetches request.app.state.limiter fresh
-# on every request, not at __init__ time — by the time any real request
-# arrives, lifespan has already completed and app.state.limiter is set.
-app.add_middleware(RateLimitMiddleware)
-app.include_router(admin.router)
-app.include_router(proxy.router)
 
-@app.get("/health")
-async def health_check():
-    # simple liveness check — still passes through RateLimitMiddleware
-    # since middleware wraps every request to the app, including this one
-    return {"status": "ok"}
+async def handle_redis_error(request: Request, exc: RedisError) -> JSONResponse:
+    logger.error("redis_error", path=request.url.path, error=str(exc))
+    return JSONResponse(status_code=503, content={"error": "Rate limiter unavailable"})
+
+
+def create_app() -> FastAPI:
+    """Builds a complete, independent gateway. Tests call this for a fresh app."""
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.debug)
+
+    app = FastAPI(title="Rate Limiter Gateway", lifespan=lifespan)
+
+    # middleware is registered BEFORE lifespan has run, so the limiter does NOT
+    # exist yet at this line. That is fine: dispatch() fetches it per request.
+    app.add_middleware(
+        RateLimitMiddleware, exempt_paths=OPERATIONAL_PATHS, fail_open=settings.fail_open
+    )
+    # the middleware added LAST runs FIRST, so logging wraps rate limiting
+    # and 429 responses are logged too
+    app.add_middleware(RequestLoggingMiddleware, quiet_paths=OPERATIONAL_PATHS)
+
+    app.add_exception_handler(RateLimitExceeded, handle_rate_limit_exceeded)
+    app.add_exception_handler(RedisError, handle_redis_error)
+
+    app.include_router(admin.router)
+    app.include_router(proxy.router)
+    app.include_router(metrics.router)
+
+    @app.get("/health")
+    async def health_check():
+        # liveness only: "is this process responding", so it doesn't touch Redis
+        return {"status": "ok"}
+
+    return app
+
+
+app = create_app()
