@@ -1,0 +1,25 @@
+services:
+  redis:
+    image: redis:7-alpine
+    # no `ports:` on purpose: only the gateway needs Redis, and publishing 6379
+    # would clash with a Redis container already running on this machine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  gateway:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      # overrides .env: inside the Compose network, Redis is reached by service name
+      RL_REDIS__HOST: redis
+      RL_REDIS__PORT: "6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
